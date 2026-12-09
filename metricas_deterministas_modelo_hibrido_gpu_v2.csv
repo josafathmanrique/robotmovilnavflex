@@ -1,0 +1,17 @@
+﻿Mapa,Tipo,Control,Llego,Choque,Pasos,Tiempo[s],Recorrido[m],DistMinPared[m],Fitness
+Mapa 1 (Laberinto 3 Pasillos),Entrenamiento,FIS Base,no,no,420,50.4,38.88,0.44,152.6
+Mapa 1 (Laberinto 3 Pasillos),Entrenamiento,Hibrido,SI,no,204,24.5,23.30,0.31,4492.8
+Mapa 2 (Zig-Zag Horizontal),Entrenamiento,FIS Base,no,no,420,50.4,38.18,0.43,-12.3
+Mapa 2 (Zig-Zag Horizontal),Entrenamiento,Hibrido,SI,no,181,21.7,20.83,0.35,4567.8
+Mapa 3 (Islas Centrales),Entrenamiento,FIS Base,no,no,420,50.4,40.08,0.44,642.2
+Mapa 3 (Islas Centrales),Entrenamiento,Hibrido,SI,no,124,14.9,13.85,0.31,4770.3
+Mapa 1b (Meta Esquina Inf),Entrenamiento,FIS Base,no,no,420,50.4,38.88,0.44,466.6
+Mapa 1b (Meta Esquina Inf),Entrenamiento,Hibrido,SI,no,239,28.7,27.26,0.35,4346.5
+Mapa 2b (Retorno Invertido),Entrenamiento,FIS Base,no,no,420,50.4,38.18,0.43,-12.2
+Mapa 2b (Retorno Invertido),Entrenamiento,Hibrido,SI,no,181,21.7,20.83,0.35,4567.8
+Mapa 3b (Meta Cruzada),Entrenamiento,FIS Base,no,no,420,50.4,40.68,0.44,464.5
+Mapa 3b (Meta Cruzada),Entrenamiento,Hibrido,SI,no,106,12.7,12.14,0.35,4828.9
+Prueba A (Puerta Central),PRUEBA (no vista),FIS Base,SI,no,244,29.3,23.27,0.37,4388.9
+Prueba A (Puerta Central),PRUEBA (no vista),Hibrido,SI,no,107,12.8,12.33,0.37,4817.8
+Prueba B (Bolsillo en C),PRUEBA (no vista),FIS Base,SI,no,244,29.3,23.81,0.75,4389.2
+Prueba B (Bolsillo en C),PRUEBA (no vista),Hibrido,SI,no,96,11.5,11.23,0.65,4871.7
