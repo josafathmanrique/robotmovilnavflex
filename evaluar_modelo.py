@@ -1,66 +1,37 @@
 """
 evaluar_modelo.py  -  Evaluacion del Proyecto 8 (FIS + ANN + GA)
 
-Compara el FIS Base (27 reglas, sin ANN) contra el Hibrido (FIS + ANN + GA)
-usando EXACTAMENTE la misma configuracion con la que se entreno
-(1 rayo por sensor, dt = 0.12, 420 pasos max, colision de cuerpo completo, mismo freno cerca de la meta).
+Compara el FIS Base (27 reglas, sin ANN) contra el Hibrido (FIS + ANN + GA) usando la MISMA ley de control,
+dinamica y parametros del entrenamiento (todo se importa de entrenar_robot_gpu.py).
 
-Mapas:
-  - 6 de ENTRENAMIENTO (los de crear_mapas)
-  - 2 de PRUEBA que el GA nunca vio (para hablar de generalizacion)
+Que mide:
+  1) Escenarios fijos sin ruido: 6 de entrenamiento + 2 mapas de PRUEBA con paredes nunca vistas.
+  2) Robustez con ruido sensorial (0.02 y 0.04), 200 corridas por escenario.
+  3) GENERALIZACION a pares inicio-meta aleatorios NUNCA vistos, en los 3 mapas base (100 pares por mapa).
 
-Salidas:
-  metricas_deterministas.csv   (sin ruido: llego, choque, pasos, recorrido, distancia minima, fitness)
-  metricas_ruido.csv           (tasa de exito / choque con ruido 0.02 y 0.04, 200 corridas por mapa)
-  fig_trayectorias.png         (trayectorias FIS Base vs Hibrido en los 8 mapas)
-  fig_distancia_obstaculos.png (distancia minima a las paredes vs tiempo)
+Salidas (el sufijo es el nombre del modelo, para poder comparar modelos sin sobrescribir):
+  metricas_deterministas_<modelo>.csv, metricas_ruido_<modelo>.csv, metricas_pares_aleatorios_<modelo>.csv
+  fig_trayectorias_<modelo>.png, fig_distancia_obstaculos_<modelo>.png
 
 Uso:
-  python evaluar_modelo.py                 # usa modelo_hibrido_gpu.pt
-  python evaluar_modelo.py mi_modelo.pt    # otro archivo
-  python evaluar_modelo.py --no-show       # guarda las figuras sin abrir ventanas
+  python evaluar_modelo.py                          # modelo_hibrido_gpu_v2.pt
+  python evaluar_modelo.py modelo_hibrido_gpu.pt    # otro modelo (p. ej. el anterior)
+  python evaluar_modelo.py --no-show                # guarda las figuras sin abrir ventanas
 """
 import sys
 import csv
+from pathlib import Path
 import numpy as np
 import torch
 import matplotlib.pyplot as plt
 
-from entrenar_robot_gpu import FISVectorizado, leer_sensores_gpu, crear_mapas
+from entrenar_robot_gpu import (
+    device, FISVectorizado, leer_sensores_gpu, crear_mapas, crear_mapas_prueba, GeneradorPares,
+    decodificar_ann, control_hibrido, NUM_GENES, RUTA_MODELO,
+    DT_SIM as DT, MAX_PASOS, RANGO_MAX, RADIO_ROBOT as RADIO, UMBRAL_META,
+)
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-# Parametros IDENTICOS a evaluar_poblacion() del entrenamiento
-DT = 0.12
-MAX_PASOS = 420
-RANGO_MAX = 2.5
-RADIO = 0.25
-UMBRAL_META = 0.55
-N_IN, N_HID, N_OUT = 8, 12, 2
 ANG_SENSORES = torch.tensor([0.0, np.pi / 4, -np.pi / 4], device=device)
-
-
-# ==============================================================================
-# MAPAS DE PRUEBA (el GA nunca entreno en ellos)
-# ==============================================================================
-def crear_mapas_prueba(dev):
-    borde = [[0, 0, 10, 0], [10, 0, 10, 10], [10, 10, 0, 10], [0, 10, 0, 0]]
-
-    # A: dos habitaciones unidas por una puerta central + dos obstaculos sueltos
-    pA = torch.tensor(borde + [
-        [5.0, 0.0, 5.0, 4.2], [5.0, 5.8, 5.0, 10.0],
-        [2.0, 6.5, 3.5, 6.5], [6.5, 3.5, 8.0, 3.5]
-    ], dtype=torch.float32, device=dev)
-
-    # B: "bolsillo en C" abierto hacia la meta: probar trampas de minimo local
-    pB = torch.tensor(borde + [
-        [4.0, 3.0, 4.0, 7.0], [4.0, 7.0, 7.0, 7.0], [4.0, 3.0, 7.0, 3.0]
-    ], dtype=torch.float32, device=dev)
-
-    return [
-        {"nombre": "Prueba A (Puerta Central)", "paredes": pA, "inicio": [1.2, 8.8, -np.pi / 2], "meta": [8.8, 1.5]},
-        {"nombre": "Prueba B (Bolsillo en C)",  "paredes": pB, "inicio": [1.2, 5.0, 0.0],        "meta": [8.8, 5.0]},
-    ]
 
 
 # ==============================================================================
@@ -81,23 +52,25 @@ def dist_a_paredes(x, y, paredes):
 # SIMULACION (misma dinamica que evaluar_poblacion, pero registrando metricas)
 # ==============================================================================
 @torch.no_grad()
-def simular(mapa, fis, crom=None, N=1, ruido=0.0):
-    """crom=None -> FIS Base.  crom=tensor(134,) -> Hibrido.  N robots en paralelo (mismo cromosoma)."""
+def simular(mapa, fis, crom=None, N=1, ruido=0.0, inicios=None, metas=None):
+    """crom=None -> FIS Base.  crom=tensor(NUM_GENES,) -> Hibrido.
+    N robots en paralelo. Por defecto todos salen del inicio/meta del mapa; con 'inicios' (N,3) y 'metas' (N,2)
+    cada robot puede tener su propio par inicio-meta (misma geometria de paredes)."""
     paredes = mapa["paredes"]
-    meta_x, meta_y = mapa["meta"]
 
+    ann = None
     if crom is not None:
-        C = crom.to(device).unsqueeze(0).expand(N, -1)
-        idx1 = N_IN * N_HID
-        W1 = C[:, :idx1].reshape(N, N_HID, N_IN)
-        b1 = C[:, idx1:idx1 + N_HID].unsqueeze(2)
-        idx2 = idx1 + N_HID
-        W2 = C[:, idx2:idx2 + N_HID * N_OUT].reshape(N, N_OUT, N_HID)
-        b2 = C[:, idx2 + N_HID * N_OUT:].unsqueeze(2)
+        ann = decodificar_ann(crom.to(device).unsqueeze(0).expand(N, -1))
 
-    x = torch.full((N,), float(mapa["inicio"][0]), device=device)
-    y = torch.full((N,), float(mapa["inicio"][1]), device=device)
-    theta = torch.full((N,), float(mapa["inicio"][2]), device=device)
+    if inicios is None:
+        x = torch.full((N,), float(mapa["inicio"][0]), device=device)
+        y = torch.full((N,), float(mapa["inicio"][1]), device=device)
+        theta = torch.full((N,), float(mapa["inicio"][2]), device=device)
+        meta_x, meta_y = mapa["meta"]
+    else:
+        x, y, theta = inicios[:, 0].clone(), inicios[:, 1].clone(), inicios[:, 2].clone()
+        meta_x, meta_y = metas[:, 0], metas[:, 1]
+
     v_prev = torch.zeros(N, device=device)
     w_prev = torch.zeros(N, device=device)
 
@@ -141,20 +114,8 @@ def simular(mapa, fis, crom=None, N=1, ruido=0.0):
 
         v_fis, w_fis = fis.forward(d)
 
-        if crom is not None:
-            ang_meta = torch.atan2(meta_y - y, meta_x - x)
-            err_ang = torch.atan2(torch.sin(ang_meta - theta), torch.cos(ang_meta - theta))
-            x_in = torch.stack([
-                d[:, 0] / RANGO_MAX, d[:, 1] / RANGO_MAX, d[:, 2] / RANGO_MAX,
-                torch.clamp(dist_meta / 12.0, max=1.0),
-                torch.sin(err_ang), torch.cos(err_ang),
-                v_prev, w_prev / 2.2
-            ], dim=1).unsqueeze(2)
-            h = torch.tanh(torch.bmm(W1, x_in) + b1)
-            y_corr = torch.tanh(torch.bmm(W2, h) + b2).squeeze(2)
-            factor_freno = torch.clamp(dist_meta / 1.4, min=0.25, max=1.0)
-            v = torch.clamp((v_fis + 0.45 * y_corr[:, 0]) * factor_freno, 0.05, 1.0)
-            w = torch.clamp(w_fis + 2.10 * y_corr[:, 1], -2.4, 2.4)
+        if ann is not None:
+            v, w = control_hibrido(v_fis, w_fis, d, x, y, theta, meta_x, meta_y, v_prev, w_prev, ann)
         else:
             v, w = v_fis, w_fis
 
@@ -216,15 +177,15 @@ def guardar_csv(nombre, encabezados, filas):
 # ==============================================================================
 if __name__ == "__main__":
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    ruta_modelo = args[0] if args else "modelo_hibrido_gpu.pt"
+    ruta_modelo = args[0] if args else RUTA_MODELO
     mostrar = "--no-show" not in sys.argv
+    suf = Path(ruta_modelo).stem
 
     torch.manual_seed(0)  # ruido reproducible
 
     ckpt = torch.load(ruta_modelo, map_location=device, weights_only=True)
     crom = ckpt["cromosoma"].to(device)
-    esperados = (N_IN * N_HID + N_HID) + (N_HID * N_OUT + N_OUT)
-    assert crom.numel() == esperados, f"El cromosoma tiene {crom.numel()} genes y se esperaban {esperados}"
+    assert crom.numel() == NUM_GENES, f"El cromosoma tiene {crom.numel()} genes y se esperaban {NUM_GENES}"
     print(f"Modelo cargado: {ruta_modelo} | genes: {crom.numel()} | dispositivo: {device}")
 
     fis = FISVectorizado(device)
@@ -251,13 +212,12 @@ if __name__ == "__main__":
                 f"{r['fitness'][0].item():.1f}",
             ])
     enc_det = ["Mapa", "Tipo", "Control", "Llego", "Choque", "Pasos", "Tiempo[s]", "Recorrido[m]", "DistMinPared[m]", "Fitness"]
-    imprimir_tabla("=== RESULTADOS SIN RUIDO (1 corrida por mapa) ===", enc_det, filas_det)
-    guardar_csv("metricas_deterministas.csv", enc_det, filas_det)
+    imprimir_tabla("=== ESCENARIOS FIJOS SIN RUIDO (1 corrida por escenario) ===", enc_det, filas_det)
+    guardar_csv(f"metricas_deterministas_{suf}.csv", enc_det, filas_det)
 
     fit_train = np.mean([resultados[(m["nombre"], "Hibrido")]["fitness"][0].item() for m in mapas_train])
     fit_train_fis = np.mean([resultados[(m["nombre"], "FIS Base")]["fitness"][0].item() for m in mapas_train])
-    print(f"\nFitness promedio en los 6 mapas de entrenamiento (sin ruido):  Hibrido = {fit_train:.1f} | FIS Base = {fit_train_fis:.1f}")
-    print("(El log de entrenamiento uso ruido 0.02, asi que debe quedar cercano pero no identico al valor del Hibrido.)")
+    print(f"\nFitness promedio en los 6 escenarios fijos (sin ruido):  Hibrido = {fit_train:.1f} | FIS Base = {fit_train_fis:.1f}")
 
     # ---------------------------------------------------------------- 2) Robustez con ruido
     N_RUIDO = 200
@@ -273,23 +233,44 @@ if __name__ == "__main__":
     enc_ruido = ["Mapa", "Tipo", "Control"]
     for s in niveles:
         enc_ruido += [f"Exito%@{s}", f"Choque%@{s}"]
-    imprimir_tabla(f"=== ROBUSTEZ CON RUIDO SENSORIAL ({N_RUIDO} corridas por mapa y control) ===", enc_ruido, filas_ruido)
-    guardar_csv("metricas_ruido.csv", enc_ruido, filas_ruido)
+    imprimir_tabla(f"=== ROBUSTEZ CON RUIDO SENSORIAL ({N_RUIDO} corridas por escenario y control) ===", enc_ruido, filas_ruido)
+    guardar_csv(f"metricas_ruido_{suf}.csv", enc_ruido, filas_ruido)
 
-    # Resumen entrenamiento vs prueba (ruido 0.02)
-    print("\n=== RESUMEN: tasa de exito promedio con ruido 0.02 ===")
+    # ---------------------------------------------------------------- 3) Pares inicio-meta aleatorios NO vistos
+    N_PARES = 100
+    gen_eval = GeneradorPares(mapas_train[:3], semilla=2024, inicios_por_mapa=80, metas_por_inicio=2)
+    por_mapa = gen_eval.muestrear_por_mapa(N_PARES)
+    filas_par = []
+    for m, pares in zip(mapas_train[:3], por_mapa):
+        ini = torch.tensor([p["inicio"] for p in pares], dtype=torch.float32, device=device)
+        met = torch.tensor([p["meta"] for p in pares], dtype=torch.float32, device=device)
+        for nombre_ctrl, c in controles:
+            for s in (0.0, 0.02):
+                r = simular(m, fis, c, N=len(pares), ruido=s, inicios=ini, metas=met)
+                ok = r["llego"]
+                pasos_ok = r["pasos"][ok].mean().item() if ok.any() else float("nan")
+                rec_ok = r["recorrido"][ok].mean().item() if ok.any() else float("nan")
+                filas_par.append([
+                    m["nombre"], len(pares), nombre_ctrl, s,
+                    f"{100 * ok.float().mean().item():.1f}", f"{100 * r['choco'].float().mean().item():.1f}",
+                    f"{pasos_ok:.0f}", f"{rec_ok:.1f}",
+                ])
+    enc_par = ["Mapa", "Pares", "Control", "Ruido", "Exito%", "Choque%", "PasosMed(exitos)", "Recorrido[m](exitos)"]
+    imprimir_tabla("=== GENERALIZACION: PARES INICIO-META ALEATORIOS NO VISTOS (misma geometria de paredes) ===", enc_par, filas_par)
+    guardar_csv(f"metricas_pares_aleatorios_{suf}.csv", enc_par, filas_par)
+
+    print("\n=== RESUMEN: exito medio en pares aleatorios no vistos ===")
     for nombre_ctrl, _ in controles:
-        for etiqueta in ("Entrenamiento", "PRUEBA (no vista)"):
-            vals = [float(f[3]) for f in filas_ruido if f[2] == nombre_ctrl and f[1] == etiqueta]
-            print(f"  {nombre_ctrl:9s} | {etiqueta:18s} | exito medio = {np.mean(vals):5.1f}%")
+        for s in (0.0, 0.02):
+            vals = [float(f[4]) for f in filas_par if f[2] == nombre_ctrl and f[3] == s]
+            print(f"  {nombre_ctrl:9s} | ruido {s:4.2f} | exito medio (3 mapas) = {np.mean(vals):5.1f}%")
 
-    # ---------------------------------------------------------------- 3) Figuras
+    # ---------------------------------------------------------------- 4) Figuras (escenarios fijos, sin ruido)
     fig1, axs1 = plt.subplots(2, 4, figsize=(20, 10.5))
     fig2, axs2 = plt.subplots(2, 4, figsize=(20, 8.5))
     for k, (m, tipo) in enumerate(todos):
         a1, a2 = axs1.flat[k], axs2.flat[k]
 
-        # Trayectorias
         dibujar_paredes(a1, m["paredes"])
         r_f = resultados[(m["nombre"], "FIS Base")]
         r_h = resultados[(m["nombre"], "Hibrido")]
@@ -306,7 +287,6 @@ if __name__ == "__main__":
         if k == 0:
             a1.legend([l_f, l_h], ["FIS Base (27 reglas)", "Hibrido (FIS+ANN+GA)"], loc="upper right", fontsize=8)
 
-        # Distancia minima a paredes
         for r, est, lab in ((r_f, "r--", "FIS Base"), (r_h, "b-", "Hibrido")):
             serie = r["dist_hist"][:, 0]
             serie = serie[~np.isnan(serie)]
@@ -320,10 +300,10 @@ if __name__ == "__main__":
     fig1.suptitle("Trayectorias: FIS Base vs Hibrido (sin ruido)", fontsize=14)
     fig2.suptitle("Distancia minima a las paredes a lo largo del tiempo (sin ruido)", fontsize=14)
     fig1.tight_layout(h_pad=3.0, rect=[0, 0, 1, 0.96]); fig2.tight_layout(h_pad=3.0, rect=[0, 0, 1, 0.96])
-    fig1.savefig("fig_trayectorias.png", dpi=150)
-    fig2.savefig("fig_distancia_obstaculos.png", dpi=150)
-    print("\n  -> guardado: fig_trayectorias.png")
-    print("  -> guardado: fig_distancia_obstaculos.png")
+    fig1.savefig(f"fig_trayectorias_{suf}.png", dpi=150)
+    fig2.savefig(f"fig_distancia_obstaculos_{suf}.png", dpi=150)
+    print(f"\n  -> guardado: fig_trayectorias_{suf}.png")
+    print(f"  -> guardado: fig_distancia_obstaculos_{suf}.png")
 
     if mostrar:
         plt.show()

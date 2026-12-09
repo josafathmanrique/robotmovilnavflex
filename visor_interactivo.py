@@ -1,31 +1,33 @@
 import sys
+import math
 import pygame
 import torch
 import numpy as np
-from entrenar_robot_gpu import FISVectorizado, leer_sensores_gpu, verificar_colision_cuerpo, crear_mapas
+from entrenar_robot_gpu import (
+    device, FISVectorizado, leer_sensores_gpu, verificar_colision_cuerpo,
+    crear_mapas, crear_mapas_prueba, GeneradorPares, decodificar_ann, control_hibrido,
+    DT_SIM, RANGO_MAX, RADIO_ROBOT, UMBRAL_META, RUIDO_ENTRENAMIENTO, RUTA_MODELO,
+)
 
-# Cargar modelo entrenado en GPU
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-checkpoint = torch.load("modelo_hibrido_gpu.pt", map_location=device, weights_only=True)
-cromosoma = checkpoint["cromosoma"].unsqueeze(0).to(device)
-
-# Decodificar pesos ANN (8 -> 12 -> 2)
-n_in, n_hid, n_out = 8, 12, 2
-idx1 = n_in * n_hid
-W1 = cromosoma[:, :idx1].view(1, n_hid, n_in)
-b1 = cromosoma[:, idx1:idx1 + n_hid].unsqueeze(2)
-idx2 = idx1 + n_hid
-W2 = cromosoma[:, idx2:idx2 + n_hid * n_out].view(1, n_out, n_hid)
-b2 = cromosoma[:, idx2 + n_hid * n_out:].unsqueeze(2)
+# ==============================================================================
+# Este visor ejecuta EXACTAMENTE la misma ley de control, dt, sensores y ruido que el entrenamiento
+# (todo se importa de entrenar_robot_gpu.py). Solo cambia la velocidad de reproduccion en pantalla.
+# Uso:  python visor_interactivo.py [modelo.pt]
+# ==============================================================================
+ruta_modelo = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else RUTA_MODELO
+checkpoint = torch.load(ruta_modelo, map_location=device, weights_only=True)
+ann = decodificar_ann(checkpoint["cromosoma"].unsqueeze(0).to(device))
 
 fis = FISVectorizado(device)
-mapas = crear_mapas(device)
+mapas = crear_mapas(device)[:3] + crear_mapas_prueba(device)   # teclas 1-3: entrenamiento | 4-5: paredes nunca vistas
+generador = GeneradorPares(mapas, semilla=5, inicios_por_mapa=25, metas_por_inicio=2)
+ang_sensores = torch.tensor([0.0, np.pi / 4, -np.pi / 4], device=device)
 
-# Configuración visual PyGame (60 FPS)
+# Configuración visual PyGame
 pygame.init()
 ANCHO, ALTO = 1180, 740
 pantalla = pygame.display.set_mode((ANCHO, ALTO))
-pygame.display.set_caption("Laboratorio Robot Móvil Autónomo (FIS + ANN + GA) - 60 FPS")
+pygame.display.set_caption(f"Laboratorio Robot Móvil Autónomo (FIS + ANN + GA) - {ruta_modelo}")
 reloj = pygame.time.Clock()
 fuente_titulo = pygame.font.SysFont("Consolas", 18, bold=True)
 fuente_texto  = pygame.font.SysFont("Consolas", 14)
@@ -45,36 +47,75 @@ usar_ann = True
 ruido_activo = False
 paredes_extra = []
 inicio_dibujo = None
+velocidad = 2.0          # factor de tiempo de reproduccion (1.0 = tiempo real de la simulacion)
+acum = 0.0               # tiempo de simulacion pendiente de avanzar
 
-def reiniciar_robot():
+def reiniciar_robot(par=None):
+    """par: dict con 'inicio' y 'meta' (de GeneradorPares). Si es None usa el escenario base del mapa."""
     m = mapas[mapa_idx]
-    paredes_base = m["paredes"]
+    ini = (par or m)["inicio"]
+    meta = (par or m)["meta"]
+    paredes = m["paredes"]
     if paredes_extra:
-        extra_t = torch.tensor(paredes_extra, dtype=torch.float32, device=device)
-        paredes = torch.cat([paredes_base, extra_t], dim=0)
-    else:
-        paredes = paredes_base
-    return {
-        "x": torch.tensor([m["inicio"][0]], device=device),
-        "y": torch.tensor([m["inicio"][1]], device=device),
-        "theta": torch.tensor([m["inicio"][2]], device=device),
-        "meta": list(m["meta"]),
+        paredes = torch.cat([paredes, torch.tensor(paredes_extra, dtype=torch.float32, device=device)], dim=0)
+    s = {
+        "x": torch.tensor([ini[0]], device=device),
+        "y": torch.tensor([ini[1]], device=device),
+        "theta": torch.tensor([ini[2]], device=device),
+        "meta": list(meta),
         "paredes": paredes,
-        "v_prev": torch.tensor([0.0], device=device),
-        "w_prev": torch.tensor([0.0], device=device),
-        "tray": [(m["inicio"][0], m["inicio"][1])],
+        "v_prev": torch.zeros(1, device=device),
+        "w_prev": torch.zeros(1, device=device),
+        "v": 0.0, "w": 0.0,
+        "tray": [(ini[0], ini[1])],
         "pasos": 0,
-        "estado_msg": "NAVEGANDO"
+        "estado_msg": "NAVEGANDO",
+        "pose_prev": (ini[0], ini[1], ini[2]),
+        "pose": (ini[0], ini[1], ini[2]),
     }
+    sensar(s)
+    return s
+
+@torch.no_grad()
+def sensar(s):
+    """Lee sensores, evalua el FIS y guarda lo necesario para la telemetria (no mueve el robot)."""
+    d = leer_sensores_gpu(s["x"], s["y"], s["theta"], s["paredes"], ang_sensores, RANGO_MAX)
+    if ruido_activo:
+        d = torch.clamp(d + torch.randn_like(d) * RUIDO_ENTRENAMIENTO, 0.0, RANGO_MAX)
+    v_fis, w_fis, agg_w = fis.forward(d, retornar_agg=True)
+    s["d"], s["v_fis"], s["w_fis"], s["agg_w"] = d, v_fis, w_fis, agg_w
+    s["dist_meta"] = torch.sqrt((s["meta"][0] - s["x"]) ** 2 + (s["meta"][1] - s["y"]) ** 2)
+
+@torch.no_grad()
+def avanzar(s):
+    """Un paso de simulacion, con el mismo orden de operaciones que evaluar_poblacion()."""
+    sensar(s)
+    if s["estado_msg"] != "NAVEGANDO":
+        return
+    if verificar_colision_cuerpo(s["x"], s["y"], s["paredes"], RADIO_ROBOT).item():
+        s["estado_msg"] = "COLISION DETECTADA"
+        return
+    if s["dist_meta"].item() < UMBRAL_META:
+        s["estado_msg"] = "META ALCANZADA!"
+        return
+
+    if usar_ann:
+        v, w = control_hibrido(s["v_fis"], s["w_fis"], s["d"], s["x"], s["y"], s["theta"],
+                               s["meta"][0], s["meta"][1], s["v_prev"], s["w_prev"], ann)
+    else:
+        v, w = s["v_fis"], s["w_fis"]
+
+    s["pose_prev"] = s["pose"]
+    s["x"] = s["x"] + v * torch.cos(s["theta"]) * DT_SIM
+    s["y"] = s["y"] + v * torch.sin(s["theta"]) * DT_SIM
+    s["theta"] = torch.atan2(torch.sin(s["theta"] + w * DT_SIM), torch.cos(s["theta"] + w * DT_SIM))
+    s["v_prev"], s["w_prev"] = v, w
+    s["v"], s["w"] = v.item(), w.item()
+    s["pasos"] += 1
+    s["pose"] = (s["x"].item(), s["y"].item(), s["theta"].item())
+    s["tray"].append((s["pose"][0], s["pose"][1]))
 
 sim = reiniciar_robot()
-# ang_sensores = torch.tensor([0.0, np.pi / 4, -np.pi / 4], device=device)
-ang_sensores = torch.tensor([
-    0.0, -0.24, 0.24,                     # Cono Sensor Frontal (0° ± 14°)
-    np.pi / 4, np.pi / 4 - 0.24, np.pi / 4 + 0.24,   # Cono Sensor Izquierdo (+45° ± 14°)
-    -np.pi / 4, -np.pi / 4 - 0.24, -np.pi / 4 + 0.24 # Cono Sensor Derecho (-45° ± 14°)
-], device=device)
-dt = 0.05  # Paso fino para animación suave a 60 FPS
 
 while True:
     for evento in pygame.event.get():
@@ -82,15 +123,12 @@ while True:
             pygame.quit()
             sys.exit()
         elif evento.type == pygame.KEYDOWN:
-            if evento.key == pygame.K_1:
-                mapa_idx, paredes_extra = 0, []
+            if evento.key in (pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4, pygame.K_5):
+                mapa_idx = {pygame.K_1: 0, pygame.K_2: 1, pygame.K_3: 2, pygame.K_4: 3, pygame.K_5: 4}[evento.key]
+                paredes_extra = []
                 sim = reiniciar_robot()
-            elif evento.key == pygame.K_2:
-                mapa_idx, paredes_extra = 1, []
-                sim = reiniciar_robot()
-            elif evento.key == pygame.K_3:
-                mapa_idx, paredes_extra = 2, []
-                sim = reiniciar_robot()
+            elif evento.key == pygame.K_p:   # par inicio-meta aleatorio en zona libre del mapa actual
+                sim = reiniciar_robot(generador.uno(mapa_idx))
             elif evento.key == pygame.K_h:
                 usar_ann = not usar_ann
             elif evento.key == pygame.K_n:
@@ -100,6 +138,10 @@ while True:
             elif evento.key == pygame.K_c:
                 paredes_extra = []
                 sim = reiniciar_robot()
+            elif evento.key in (pygame.K_PLUS, pygame.K_EQUALS, pygame.K_KP_PLUS):
+                velocidad = min(8.0, velocidad * 1.5)
+            elif evento.key in (pygame.K_MINUS, pygame.K_KP_MINUS):
+                velocidad = max(0.25, velocidad / 1.5)
         elif evento.type == pygame.MOUSEBUTTONDOWN:
             mx, my = pygame.mouse.get_pos()
             wx, wy = px_a_mundo(mx, my)
@@ -114,56 +156,32 @@ while True:
             wx, wy = px_a_mundo(mx, my)
             if np.hypot(wx - inicio_dibujo[0], wy - inicio_dibujo[1]) > 0.2:
                 paredes_extra.append([inicio_dibujo[0], inicio_dibujo[1], wx, wy])
-                m = mapas[mapa_idx]
                 extra_t = torch.tensor(paredes_extra, dtype=torch.float32, device=device)
-                sim["paredes"] = torch.cat([m["paredes"], extra_t], dim=0)
+                sim["paredes"] = torch.cat([mapas[mapa_idx]["paredes"], extra_t], dim=0)
             inicio_dibujo = None
 
-    # Paso de control y física
-    with torch.no_grad():
-        # d = leer_sensores_gpu(sim["x"], sim["y"], sim["theta"], sim["paredes"], ang_sensores, 2.5)
-        d_cono = leer_sensores_gpu(sim["x"], sim["y"], sim["theta"], sim["paredes"], ang_sensores, 2.5)
-        d = d_cono.view(1, 3, 3).min(dim=2).values
-        if ruido_activo:
-            d = torch.clamp(d + torch.randn_like(d) * 0.04, 0.0, 2.5)
+    # Paso de control y física: dt de simulacion FIJO (= entrenamiento); la velocidad solo cambia cuantos pasos se avanzan por segundo real
+    dt_real = min(reloj.get_time() / 1000.0, 0.05)
+    if sim["estado_msg"] == "NAVEGANDO":
+        acum += dt_real * velocidad
+        n_pasos = 0
+        while acum >= DT_SIM and n_pasos < 12:
+            avanzar(sim)
+            acum -= DT_SIM
+            n_pasos += 1
+            if sim["estado_msg"] != "NAVEGANDO":
+                break
+        acum = min(acum, DT_SIM)
+    else:
+        acum = 0.0
+        sensar(sim)
 
-        v_fis, w_fis, agg_w = fis.forward(d, retornar_agg=True)
-
-        meta_x, meta_y = sim["meta"][0], sim["meta"][1]
-        dist_meta = torch.sqrt((meta_x - sim["x"]) ** 2 + (meta_y - sim["y"]) ** 2)
-
-        if usar_ann:
-            ang_meta = torch.atan2(meta_y - sim["y"], meta_x - sim["x"])
-            err_ang = torch.atan2(torch.sin(ang_meta - sim["theta"]), torch.cos(ang_meta - sim["theta"]))
-            x_in = torch.stack([
-                d[:, 0] / 2.5, d[:, 1] / 2.5, d[:, 2] / 2.5,
-                torch.clamp(dist_meta / 12.0, max=1.0),
-                torch.sin(err_ang), torch.cos(err_ang),
-                sim["v_prev"], sim["w_prev"] / 2.2
-            ], dim=1).unsqueeze(2)
-            h = torch.tanh(torch.bmm(W1, x_in) + b1)
-            y_corr = torch.tanh(torch.bmm(W2, h) + b2).squeeze(2)
-
-            w = torch.clamp(w_fis + 2.10 * y_corr[:, 1], -2.4, 2.4)
-            factor_freno = torch.clamp(dist_meta / 1.4, min=0.25, max=1.0)
-            cerca_meta = (dist_meta < 1.8).float()
-            factor_curva = 1.0 - cerca_meta * (1.0 - 1.0 / (1.0 + 0.65 * torch.abs(w)))
-            v = torch.clamp((v_fis + 0.45 * y_corr[:, 0]) * factor_freno * factor_curva, 0.05, 1.0)
-        else:
-            v, w = v_fis, w_fis
-
-        if sim["estado_msg"] == "NAVEGANDO":
-            if verificar_colision_cuerpo(sim["x"], sim["y"], sim["paredes"], 0.25).item():
-                sim["estado_msg"] = "COLISION DETECTADA"
-            elif dist_meta.item() < 0.55:
-                sim["estado_msg"] = "META ALCANZADA!"
-            else:
-                sim["x"] = sim["x"] + v * torch.cos(sim["theta"]) * dt
-                sim["y"] = sim["y"] + v * torch.sin(sim["theta"]) * dt
-                sim["theta"] = torch.atan2(torch.sin(sim["theta"] + w * dt), torch.cos(sim["theta"] + w * dt))
-                sim["v_prev"], sim["w_prev"] = v, w
-                sim["pasos"] += 1
-                sim["tray"].append((sim["x"].item(), sim["y"].item()))
+    d, v_fis, w_fis, agg_w, dist_meta = sim["d"], sim["v_fis"], sim["w_fis"], sim["agg_w"], sim["dist_meta"]
+    # Pose interpolada entre el paso anterior y el actual (solo visual)
+    alpha = acum / DT_SIM if sim["estado_msg"] == "NAVEGANDO" else 1.0
+    (px0, py0, th0), (px1, py1, th1) = sim["pose_prev"], sim["pose"]
+    rx, ry = px0 + (px1 - px0) * alpha, py0 + (py1 - py0) * alpha
+    rth = th0 + math.atan2(math.sin(th1 - th0), math.cos(th1 - th0)) * alpha
 
     # Renderizado gráfico
     pantalla.fill((22, 25, 32))
@@ -189,7 +207,6 @@ while True:
     pygame.draw.circle(pantalla, (50, 235, 110), mundo_a_px(sim["meta"][0], sim["meta"][1]), 12)
 
     # Robot y 3 Sensores Ultrasónicos con semáforo
-    rx, ry, rth = sim["x"].item(), sim["y"].item(), sim["theta"].item()
     rpx, rpy = mundo_a_px(rx, ry)
     d_np = d[0].cpu().numpy()
     for s_i, ang_s in enumerate([0.0, np.pi / 4, -np.pi / 4]):
@@ -200,8 +217,8 @@ while True:
         pygame.draw.line(pantalla, col_s, (rpx, rpy), mundo_a_px(sx, sy), 2)
         pygame.draw.circle(pantalla, col_s, mundo_a_px(sx, sy), 4)
 
-    pygame.draw.circle(pantalla, (40, 150, 245), (rpx, rpy), int(0.25 * ESCALA))
-    pygame.draw.circle(pantalla, (255, 255, 255), (rpx, rpy), int(0.25 * ESCALA), 2)
+    pygame.draw.circle(pantalla, (40, 150, 245), (rpx, rpy), int(RADIO_ROBOT * ESCALA))
+    pygame.draw.circle(pantalla, (255, 255, 255), (rpx, rpy), int(RADIO_ROBOT * ESCALA), 2)
     frente_px = mundo_a_px(rx + 0.32 * np.cos(rth), ry + 0.32 * np.sin(rth))
     pygame.draw.line(pantalla, (255, 230, 60), (rpx, rpy), frente_px, 3)
 
@@ -213,15 +230,16 @@ while True:
     pantalla.blit(fuente_texto.render(f"Escenario : {mapas[mapa_idx]['nombre']}", True, (200, 210, 230)), (px_panel, 72))
     pantalla.blit(fuente_texto.render(f"Control   : {modo_str}", True, col_modo), (px_panel, 96))
     pantalla.blit(fuente_texto.render(f"Estado    : {sim['estado_msg']}", True, (255, 220, 90)), (px_panel, 120))
-    pantalla.blit(fuente_texto.render(f"Tiempo    : {sim['pasos']*dt:5.1f} s ({sim['pasos']} pasos)", True, (200, 210, 230)), (px_panel, 144))
+    pantalla.blit(fuente_texto.render(f"Tiempo    : {sim['pasos'] * DT_SIM:5.1f} s ({sim['pasos']} pasos, dt={DT_SIM})", True, (200, 210, 230)), (px_panel, 144))
     pantalla.blit(fuente_texto.render(f"Dist Meta : {dist_meta.item():5.2f} m", True, (200, 210, 230)), (px_panel, 168))
     pantalla.blit(fuente_texto.render(f"Sensores  : F={d_np[0]:.2f}m | I={d_np[1]:.2f}m | D={d_np[2]:.2f}m", True, (200, 210, 230)), (px_panel, 192))
     pantalla.blit(fuente_texto.render(f"FIS Base  : v={v_fis.item():.2f} m/s | w={w_fis.item():+.2f} rad/s", True, (255, 140, 120)), (px_panel, 226))
-    pantalla.blit(fuente_texto.render(f"Salida Tot: v={v.item():.2f} m/s | w={w.item():+.2f} rad/s", True, (100, 245, 160)), (px_panel, 250))
+    pantalla.blit(fuente_texto.render(f"Salida Tot: v={sim['v']:.2f} m/s | w={sim['w']:+.2f} rad/s", True, (100, 245, 160)), (px_panel, 250))
+    pantalla.blit(fuente_texto.render(f"Reproduc. : {velocidad:.2f}x | Ruido: {'ON (0.02)' if ruido_activo else 'OFF'}", True, (200, 210, 230)), (px_panel, 274))
 
     # Visor gráfico de la salida agregada Mamdani (w_FIS)
-    pantalla.blit(fuente_titulo.render("INFERENCIA MAMDANI (CENTROIDE w)", True, (255, 255, 255)), (px_panel, 300))
-    box_x, box_y, box_w, box_h = px_panel, 330, 400, 130
+    pantalla.blit(fuente_titulo.render("INFERENCIA MAMDANI (CENTROIDE w)", True, (255, 255, 255)), (px_panel, 312))
+    box_x, box_y, box_w, box_h = px_panel, 342, 400, 130
     pygame.draw.rect(pantalla, (32, 36, 46), (box_x, box_y, box_w, box_h))
     agg_np = agg_w[0].cpu().numpy()
     pts_poly = [(box_x, box_y + box_h)]
@@ -231,22 +249,25 @@ while True:
         pts_poly.append((ux, uy))
     pts_poly.append((box_x + box_w, box_y + box_h))
     pygame.draw.polygon(pantalla, (45, 160, 230), pts_poly)
-    cx_w = box_x + int(((w_fis.item() + 1.8) / 3.6) * box_w)
+    w_min, w_max = fis.u_w[0].item(), fis.u_w[-1].item()   # universo de w del FIS (-2.2 .. 2.2)
+    cx_w = box_x + int(((w_fis.item() - w_min) / (w_max - w_min)) * box_w)
     pygame.draw.line(pantalla, (255, 70, 70), (cx_w, box_y), (cx_w, box_y + box_h), 3)
 
     # Controles interactivos
     controles = [
         "CONTROLES INTERACTIVOS:",
-        "[1 / 2 / 3] Cambiar de Mapa (Generalizacion)",
+        "[1-3] Mapas de entrenamiento | [4-5] Mapas NUEVOS",
+        "[P] Par inicio-meta aleatorio (no memorizado)",
         "[H] Alternar Hibrido (FIS+ANN) vs Solo FIS",
-        "[N] Activar/Desactivar Ruido Sensorial",
+        "[N] Ruido sensorial (0.02, como el entrenamiento)",
+        "[+ / -] Velocidad de reproduccion",
         "[R] Reiniciar Robot | [C] Limpiar Paredes",
         "[Clic Izq + Arrastrar] Crear Obstaculo Nuevo",
-        "[Clic Derecho] Mover la Meta en Tiempo Real"
+        "[Clic Derecho] Mover la Meta en Tiempo Real",
     ]
     for i_c, txt in enumerate(controles):
         col_c = (255, 255, 255) if i_c == 0 else (175, 190, 210)
-        pantalla.blit(fuente_texto.render(txt, True, col_c), (px_panel, 495 + i_c * 26))
+        pantalla.blit(fuente_texto.render(txt, True, col_c), (px_panel, 496 + i_c * 24))
 
     pygame.display.flip()
     reloj.tick(60)
