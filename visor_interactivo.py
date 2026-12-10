@@ -4,7 +4,7 @@ import pygame
 import torch
 import numpy as np
 from entrenar_robot_gpu import (
-    device, FISVectorizado, leer_sensores_gpu, verificar_colision_cuerpo,
+    device, FISVectorizado, leer_sensores_cono, verificar_colision_cuerpo,
     crear_mapas, crear_mapas_prueba, GeneradorPares, decodificar_ann, control_hibrido,
     DT_SIM, RANGO_MAX, RADIO_ROBOT, UMBRAL_META, RUIDO_ENTRENAMIENTO, RUTA_MODELO,
 )
@@ -17,11 +17,12 @@ from entrenar_robot_gpu import (
 ruta_modelo = sys.argv[1] if len(sys.argv) > 1 and not sys.argv[1].startswith("--") else RUTA_MODELO
 checkpoint = torch.load(ruta_modelo, map_location=device, weights_only=True)
 ann = decodificar_ann(checkpoint["cromosoma"].unsqueeze(0).to(device))
+cono = float(checkpoint.get("cono_rad", 0.0))   # semiancho del haz de los sensores (v1/v2: 0 = un rayo)
 
 fis = FISVectorizado(device)
 mapas = crear_mapas(device)[:3] + crear_mapas_prueba(device)   # teclas 1-3: entrenamiento | 4-5: paredes nunca vistas
 generador = GeneradorPares(mapas, semilla=5, inicios_por_mapa=25, metas_por_inicio=2)
-ang_sensores = torch.tensor([0.0, np.pi / 4, -np.pi / 4], device=device)
+ANG_SENS = [0.0, np.pi / 4, -np.pi / 4]
 
 # Configuración visual PyGame
 pygame.init()
@@ -79,7 +80,7 @@ def reiniciar_robot(par=None):
 @torch.no_grad()
 def sensar(s):
     """Lee sensores, evalua el FIS y guarda lo necesario para la telemetria (no mueve el robot)."""
-    d = leer_sensores_gpu(s["x"], s["y"], s["theta"], s["paredes"], ang_sensores, RANGO_MAX)
+    d = leer_sensores_cono(s["x"], s["y"], s["theta"], s["paredes"], cono, RANGO_MAX)
     if ruido_activo:
         d = torch.clamp(d + torch.randn_like(d) * RUIDO_ENTRENAMIENTO, 0.0, RANGO_MAX)
     v_fis, w_fis, agg_w = fis.forward(d, retornar_agg=True)
@@ -209,11 +210,16 @@ while True:
     # Robot y 3 Sensores Ultrasónicos con semáforo
     rpx, rpy = mundo_a_px(rx, ry)
     d_np = d[0].cpu().numpy()
-    for s_i, ang_s in enumerate([0.0, np.pi / 4, -np.pi / 4]):
+    for s_i, ang_s in enumerate(ANG_SENS):
         dist_s = d_np[s_i]
+        col_s = (255, 70, 70) if dist_s < 0.85 else ((255, 210, 60) if dist_s < 1.65 else (70, 240, 120))
+        if cono > 0:    # bordes del haz (el sensor entrega la distancia minima dentro del cono)
+            for borde in (-cono, cono):
+                bx = rx + dist_s * np.cos(rth + ang_s + borde)
+                by = ry + dist_s * np.sin(rth + ang_s + borde)
+                pygame.draw.line(pantalla, tuple(int(c * 0.55) for c in col_s), (rpx, rpy), mundo_a_px(bx, by), 1)
         sx = rx + dist_s * np.cos(rth + ang_s)
         sy = ry + dist_s * np.sin(rth + ang_s)
-        col_s = (255, 70, 70) if dist_s < 0.85 else ((255, 210, 60) if dist_s < 1.65 else (70, 240, 120))
         pygame.draw.line(pantalla, col_s, (rpx, rpy), mundo_a_px(sx, sy), 2)
         pygame.draw.circle(pantalla, col_s, mundo_a_px(sx, sy), 4)
 
@@ -235,7 +241,7 @@ while True:
     pantalla.blit(fuente_texto.render(f"Sensores  : F={d_np[0]:.2f}m | I={d_np[1]:.2f}m | D={d_np[2]:.2f}m", True, (200, 210, 230)), (px_panel, 192))
     pantalla.blit(fuente_texto.render(f"FIS Base  : v={v_fis.item():.2f} m/s | w={w_fis.item():+.2f} rad/s", True, (255, 140, 120)), (px_panel, 226))
     pantalla.blit(fuente_texto.render(f"Salida Tot: v={sim['v']:.2f} m/s | w={sim['w']:+.2f} rad/s", True, (100, 245, 160)), (px_panel, 250))
-    pantalla.blit(fuente_texto.render(f"Reproduc. : {velocidad:.2f}x | Ruido: {'ON (0.02)' if ruido_activo else 'OFF'}", True, (200, 210, 230)), (px_panel, 274))
+    pantalla.blit(fuente_texto.render(f"Reproduc. : {velocidad:.2f}x | Ruido: {('ON (%.2f)' % RUIDO_ENTRENAMIENTO) if ruido_activo else 'OFF'}", True, (200, 210, 230)), (px_panel, 274))
 
     # Visor gráfico de la salida agregada Mamdani (w_FIS)
     pantalla.blit(fuente_titulo.render("INFERENCIA MAMDANI (CENTROIDE w)", True, (255, 255, 255)), (px_panel, 312))
@@ -259,7 +265,7 @@ while True:
         "[1-3] Mapas de entrenamiento | [4-5] Mapas NUEVOS",
         "[P] Par inicio-meta aleatorio (no memorizado)",
         "[H] Alternar Hibrido (FIS+ANN) vs Solo FIS",
-        "[N] Ruido sensorial (0.02, como el entrenamiento)",
+        f"[N] Ruido sensorial ({RUIDO_ENTRENAMIENTO}, nominal del entrenamiento)",
         "[+ / -] Velocidad de reproduccion",
         "[R] Reiniciar Robot | [C] Limpiar Paredes",
         "[Clic Izq + Arrastrar] Crear Obstaculo Nuevo",

@@ -14,12 +14,17 @@ print(f"Dispositivo activo: {device} | {torch.cuda.get_device_name(0) if device.
 DT_SIM = 0.12                 # paso de simulacion [s]
 MAX_PASOS = 420
 RANGO_MAX = 2.5               # alcance de los sensores [m]
-RADIO_ROBOT = 0.25            # radio del robot / limite de colision [m]
+RADIO_ROBOT = 0.25            # radio real del robot / limite de colision en EVALUACION y visor [m]
+RADIO_ENTRENAMIENTO = 0.32    # radio de colision usado SOLO al entrenar: margen de seguridad de 7 cm
 UMBRAL_META = 0.55            # distancia a la que se considera meta alcanzada [m]
-RUIDO_ENTRENAMIENTO = 0.02    # desviacion estandar del ruido sensorial usado al entrenar [m]
+CONO_ENTRENAMIENTO = 0.24     # semiancho del haz de cada sensor [rad] (+-14 grados): lectura = minimo de 3 rayos
+RUIDO_ENTRENAMIENTO = 0.03    # ruido sensorial nominal [m] (al entrenar se sortea entre RUIDO_MIN y RUIDO_MAX)
+RUIDO_MIN, RUIDO_MAX = 0.01, 0.05
+PENALIZACION_CHOQUE = 1500.0  # (v2: 950)
 N_IN, N_HID, N_OUT = 8, 12, 2
 NUM_GENES = (N_IN * N_HID + N_HID) + (N_HID * N_OUT + N_OUT)
-RUTA_MODELO = "modelo_hibrido_gpu_v2.pt"   # el modelo anterior (modelo_hibrido_gpu.pt) NO se sobrescribe
+RUTA_MODELO = "modelo_hibrido_gpu_v3.pt"        # los modelos anteriores NO se sobrescriben
+RUTA_ESTADO = "estado_entrenamiento_v3.pt"      # para --reanudar
 
 # ==============================================================================
 # 1. MAPAS
@@ -273,6 +278,19 @@ def leer_sensores_gpu(x, y, theta, paredes, ang_sensores, rango_max=2.5):
     dists = torch.where(hit, t1, torch.full_like(t1, rango_max))
     return torch.clamp(torch.min(dists, dim=2).values, max=rango_max)
 
+def leer_sensores_cono(x, y, theta, paredes, cono=CONO_ENTRENAMIENTO, rango_max=RANGO_MAX):
+    """3 sensores (frontal, izquierdo +45, derecho -45). Con cono > 0 cada sensor tiene un haz de ancho 2*cono
+    (3 rayos: -cono, 0, +cono) y entrega la distancia MINIMA; asi detecta las puntas de pared que un solo rayo
+    (sin ancho) deja pasar mientras el cuerpo del robot si las roza. cono = 0 reproduce los modelos v1/v2 (1 rayo)."""
+    base = torch.tensor([0.0, np.pi / 4, -np.pi / 4], device=x.device)
+    if cono <= 0:
+        return leer_sensores_gpu(x, y, theta, paredes, base, rango_max)
+    off = torch.tensor([-cono, 0.0, cono], device=x.device)
+    angs = (base.unsqueeze(1) + off.unsqueeze(0)).reshape(-1)          # [F-,F0,F+, I-,I0,I+, D-,D0,D+]
+    d = leer_sensores_gpu(x, y, theta, paredes, angs, rango_max)
+    return d.reshape(x.shape[0], 3, 3).min(dim=2).values
+
+
 def verificar_colision_cuerpo(x, y, paredes, radio=0.25):
     px, py = x.unsqueeze(1), y.unsqueeze(1)
     x1, y1 = paredes[:, 0].unsqueeze(0), paredes[:, 1].unsqueeze(0)
@@ -327,12 +345,12 @@ def control_hibrido(v_fis, w_fis, d, x, y, theta, meta_x, meta_y, v_prev, w_prev
 # ==============================================================================
 @torch.no_grad()
 def evaluar_poblacion(cromosomas, fis, mapas, usar_ann=True, ruido_std=RUIDO_ENTRENAMIENTO,
-                      max_pasos=MAX_PASOS, retornar_stats=False):
+                      max_pasos=MAX_PASOS, retornar_stats=False, radio=RADIO_ROBOT,
+                      cono=CONO_ENTRENAMIENTO, penaliza_choque=PENALIZACION_CHOQUE):
     """Fitness promedio de cada cromosoma sobre la lista de escenarios 'mapas'
     (cada escenario = dict con paredes, inicio, meta). Con retornar_stats=True devuelve
     ademas la fraccion de escenarios en que llego a la meta y en que choco."""
     N = cromosomas.shape[0]
-    ang_sensores = torch.tensor([0.0, np.pi / 4, -np.pi / 4], device=device)
     dt, rango_max = DT_SIM, RANGO_MAX
     ann = decodificar_ann(cromosomas)
 
@@ -361,11 +379,11 @@ def evaluar_poblacion(cromosomas, fis, mapas, usar_ann=True, ruido_std=RUIDO_ENT
             if not activo.any():
                 break
 
-            d = leer_sensores_gpu(x, y, theta, paredes, ang_sensores, rango_max)
+            d = leer_sensores_cono(x, y, theta, paredes, cono, rango_max)
             if ruido_std > 0:
                 d = torch.clamp(d + torch.randn_like(d) * ruido_std, 0.0, rango_max)
 
-            col = verificar_colision_cuerpo(x, y, paredes, radio=RADIO_ROBOT) & activo
+            col = verificar_colision_cuerpo(x, y, paredes, radio=radio) & activo
             choco |= col
             activo &= ~col
 
@@ -397,7 +415,7 @@ def evaluar_poblacion(cromosomas, fis, mapas, usar_ann=True, ruido_std=RUIDO_ENT
         dist_final = torch.sqrt((meta_x - x) ** 2 + (meta_y - y) ** 2)
         fit_mapa = 1200.0 - 95.0 * dist_final - 45.0 * min_dist_meta + 0.25 * suma_margen - 8.0 * giro_acum
         fit_mapa += torch.where(llego, 2600.0 + 3.5 * (max_pasos - pasos_usados), torch.zeros_like(fit_mapa))
-        fit_mapa -= torch.where(choco, 950.0, torch.zeros_like(fit_mapa))
+        fit_mapa -= torch.where(choco, penaliza_choque, torch.zeros_like(fit_mapa))
         fitness_total += fit_mapa
         exito_total += llego.float()
         choque_total += choco.float()
@@ -408,102 +426,193 @@ def evaluar_poblacion(cromosomas, fis, mapas, usar_ann=True, ruido_std=RUIDO_ENT
     return fitness_total / n_m
 
 # ==============================================================================
-# 7. ENTRENAMIENTO EVOLUTIVO CON PARES INICIO-META ALEATORIOS
+# 7. ENTRENAMIENTO EVOLUTIVO v3
+#    - sensores en cono, radio de colision de entrenamiento mayor (margen), ruido sensorial aleatorio por generacion
+#    - mitad de las tareas son pares inicio-meta aleatorios nuevos en cada generacion
+#    - el mejor modelo se elige por VALIDACION robusta (con ruido, repeticiones, castigo extra a los choques),
+#      se guarda un "salon de la fama" y se confirma en un conjunto aparte; parada temprana; --reanudar
 # ==============================================================================
+def _arg(nombre, defecto):
+    for a in sys.argv:
+        if a.startswith(f"--{nombre}="):
+            return type(defecto)(a.split("=", 1)[1])
+    return defecto
+
+
+def puntaje_validacion(exito, choque, fitness):
+    """Prioriza llegar y, sobre todo, NO chocar: 100*(exito - 2*choque) y el fitness solo desempata."""
+    return 100.0 * (exito - 2.0 * choque) + 0.001 * fitness
+
+
 if __name__ == "__main__":
-    RAPIDO = "--rapido" in sys.argv       # prueba de humo: pocos individuos y generaciones
+    RAPIDO = "--rapido" in sys.argv
+    REANUDAR = "--reanudar" in sys.argv
 
-    POP_SIZE = 32 if RAPIDO else 512
-    NUM_GENS = 4 if RAPIDO else 150
-    ALEATORIOS_POR_MAPA = 1 if RAPIDO else 2     # pares aleatorios por mapa base y por generacion (3 mapas -> 6 o 12 escenarios extra)
-    VALIDAR_CADA = 2 if RAPIDO else 10
-    VAL_POR_MAPA = 2 if RAPIDO else 8            # pares de validacion no vistos por mapa base
+    POP_SIZE = _arg("pop", 32 if RAPIDO else 512)
+    MAX_GENS = _arg("gens", 6 if RAPIDO else 200)
+    ALEATORIOS_POR_MAPA = _arg("aleatorios", 1 if RAPIDO else 4)   # pares nuevos por mapa base y por generacion
+    VALIDAR_CADA = 2 if RAPIDO else 8
+    VAL_POR_MAPA = 2 if RAPIDO else 10
+    CAND_VAL = 4 if RAPIDO else 12          # candidatos (los mejores de la generacion) que se validan
+    REP_VAL = 2 if RAPIDO else 3            # repeticiones con ruido distinto por candidato
+    PACIENCIA = 3 if RAPIDO else 10         # validaciones seguidas sin mejora antes de parar
+    HOF = 3 if RAPIDO else 5                # tamano del salon de la fama
+    CONF_POR_MAPA = 2 if RAPIDO else 15     # pares del conjunto de confirmacion final
+    CONF_REP = 2 if RAPIDO else 5
+    RUIDO_VAL = 0.03
+    ELITE = 8
 
-    torch.manual_seed(42)
     mapas = crear_mapas(device)
     fis = FISVectorizado(device)
-    base = mapas[:3]   # 3 geometrias distintas (los otros 3 escenarios reutilizan las mismas paredes)
+    base = mapas[:3]                                              # 3 geometrias distintas
+    fijos = [m for i, m in enumerate(mapas) if i != 4]            # sin "Mapa 2b" (es el Mapa 2 rotado 180 grados)
 
     t_pool = time.time()
     gen_train = GeneradorPares(base, semilla=11, inicios_por_mapa=20 if RAPIDO else 100)
-    gen_val = GeneradorPares(base, semilla=99, inicios_por_mapa=6 if RAPIDO else 20)
-    mapas_val = mapas + gen_val.muestrear(VAL_POR_MAPA)
-    print(f"Pares aleatorios disponibles (entrenamiento) por mapa: {[len(p) for p in gen_train.pool]} "
-          f"| validacion fija: {len(mapas_val) - len(mapas)} pares no vistos ({time.time() - t_pool:.1f} s)")
+    gen_val = GeneradorPares(base, semilla=99, inicios_por_mapa=6 if RAPIDO else 30)
+    gen_conf = GeneradorPares(base, semilla=777, inicios_por_mapa=6 if RAPIDO else 40)
+    mapas_val = fijos + gen_val.muestrear(VAL_POR_MAPA)
+    mapas_conf = fijos + gen_conf.muestrear(CONF_POR_MAPA)
+    print(f"Pares aleatorios (entrenamiento) por mapa: {[len(p) for p in gen_train.pool]} | validacion: {len(mapas_val) - len(fijos)} pares "
+          f"| confirmacion: {len(mapas_conf) - len(fijos)} pares, todos distintos ({time.time() - t_pool:.1f} s)")
 
-    poblacion = torch.randn((POP_SIZE, NUM_GENES), device=device) * 0.7
+    def validar(cands, escenarios, rep, ruido):
+        K = cands.shape[0]
+        f, ex, ch = evaluar_poblacion(cands.repeat(rep, 1), fis, escenarios, True, ruido, retornar_stats=True, radio=RADIO_ROBOT)
+        f, ex, ch = (t.view(rep, K).mean(0) for t in (f, ex, ch))
+        return puntaje_validacion(ex, ch, f), f, ex, ch
+
+    # ---------------- estado inicial / reanudacion ----------------
+    ruta_estado = "modelo_estado_rapido.pt" if RAPIDO else RUTA_ESTADO
+    gen_ini = 1
     hist_mejor, hist_prom = [], []
-    val_gen, val_fit, val_exito = [], [], []
-    mejor_val = -1e9
-    mejor_crom = None
+    val_gen, val_fit, val_exito, val_choque = [], [], [], []
+    hof_scores, hof_croms = [], []
+    mejor_score, sin_mejora = -1e9, 0
+    torch.manual_seed(42)
+    poblacion = torch.randn((POP_SIZE, NUM_GENES), device=device) * 0.7
 
-    print(f"\nEntrenando {POP_SIZE} robots x {NUM_GENS} generaciones | cada generacion: {len(mapas)} escenarios fijos "
-          f"+ {3 * ALEATORIOS_POR_MAPA} pares aleatorios nuevos...")
+    if REANUDAR:
+        try:
+            st = torch.load(ruta_estado, map_location=device, weights_only=True)
+            poblacion = st["poblacion"].to(device)
+            POP_SIZE = poblacion.shape[0]
+            gen_ini = st["gen"] + 1
+            hist_mejor, hist_prom = st["hist_mejor"], st["hist_prom"]
+            val_gen, val_fit, val_exito, val_choque = st["val_gen"], st["val_fit"], st["val_exito"], st["val_choque"]
+            hof_scores, hof_croms = st["hof_scores"], [c.to(device) for c in st["hof_croms"]]
+            mejor_score, sin_mejora = st["mejor_score"], st["sin_mejora"]
+            print(f"Reanudando desde la generacion {gen_ini} ({ruta_estado})")
+        except FileNotFoundError:
+            print(f"No existe {ruta_estado}: se empieza desde cero")
+
+    def guardar_estado(gen):
+        torch.save({
+            "poblacion": poblacion.cpu(), "gen": gen, "hist_mejor": hist_mejor, "hist_prom": hist_prom,
+            "val_gen": val_gen, "val_fit": val_fit, "val_exito": val_exito, "val_choque": val_choque,
+            "hof_scores": hof_scores, "hof_croms": [c.cpu() for c in hof_croms],
+            "mejor_score": mejor_score, "sin_mejora": sin_mejora,
+        }, ruta_estado)
+
+    n_esc = len(fijos) + 3 * ALEATORIOS_POR_MAPA
+    print(f"\nEntrenando {POP_SIZE} robots, hasta {MAX_GENS} generaciones | {n_esc} escenarios por generacion "
+          f"({len(fijos)} fijos + {3 * ALEATORIOS_POR_MAPA} pares nuevos) | sensores en cono +-{np.degrees(CONO_ENTRENAMIENTO):.0f} gr "
+          f"| radio de entrenamiento {RADIO_ENTRENAMIENTO} m | ruido sorteado en [{RUIDO_MIN}, {RUIDO_MAX}]")
     t0 = time.time()
+    gens_hechas = 0
+    parada = False
 
-    for gen in range(1, NUM_GENS + 1):
-        mapas_gen = mapas + gen_train.muestrear(ALEATORIOS_POR_MAPA)
-        fit = evaluar_poblacion(poblacion, fis, mapas_gen, usar_ann=True, ruido_std=RUIDO_ENTRENAMIENTO)
+    for gen in range(gen_ini, MAX_GENS + 1):
+        torch.manual_seed(42 + gen)                                   # reproducible tambien al reanudar
+        gen_train.rng = np.random.RandomState(1000 + gen)
+        ruido_gen = float(np.random.RandomState(2000 + gen).uniform(RUIDO_MIN, RUIDO_MAX))
+        mapas_gen = fijos + gen_train.muestrear(ALEATORIOS_POR_MAPA)
 
-        elite_idx = torch.topk(fit, k=8).indices
+        fit = evaluar_poblacion(poblacion, fis, mapas_gen, True, ruido_gen, radio=RADIO_ENTRENAMIENTO)
         hist_mejor.append(fit.max().item())
         hist_prom.append(fit.mean().item())
+        orden = torch.topk(fit, k=max(ELITE, CAND_VAL)).indices
+        elite_idx = orden[:ELITE]
+        gens_hechas += 1
 
-        # Seleccion del mejor modelo por VALIDACION (escenarios fijos + pares no vistos, sin ruido):
-        # el fitness de entrenamiento cambia cada generacion (tareas sorteadas), asi que no es comparable entre generaciones.
-        if gen == 1 or gen % VALIDAR_CADA == 0 or gen == NUM_GENS:
-            cands = poblacion[elite_idx]
-            f_v, ex_v, ch_v = evaluar_poblacion(cands, fis, mapas_val, usar_ann=True, ruido_std=0.0, retornar_stats=True)
-            k = torch.argmax(f_v)
-            val_gen.append(gen)
-            val_fit.append(f_v[k].item())
-            val_exito.append(100.0 * ex_v[k].item())
-            if f_v[k].item() > mejor_val:
-                mejor_val = f_v[k].item()
-                mejor_crom = cands[k].clone()
-            print(f"Gen {gen:3d}/{NUM_GENS} | Fit. gen (mejor/prom): {hist_mejor[-1]:7.1f} / {hist_prom[-1]:7.1f} "
-                  f"| VALIDACION: fit {f_v[k].item():7.1f}, exito {100 * ex_v[k].item():5.1f}%, choque {100 * ch_v[k].item():4.1f}% "
-                  f"| mejor val. hasta ahora: {mejor_val:7.1f}")
+        if gen == 1 or gen % VALIDAR_CADA == 0 or gen == MAX_GENS:
+            cands = poblacion[orden[:CAND_VAL]]
+            sc, f_v, ex_v, ch_v = validar(cands, mapas_val, REP_VAL, RUIDO_VAL)
+            k = int(torch.argmax(sc))
+            val_gen.append(gen); val_fit.append(f_v[k].item())
+            val_exito.append(100 * ex_v[k].item()); val_choque.append(100 * ch_v[k].item())
+            # salon de la fama (los HOF mejores por puntaje de validacion)
+            hof_scores.append(sc[k].item()); hof_croms.append(cands[k].clone())
+            top = sorted(range(len(hof_scores)), key=lambda i: -hof_scores[i])[:HOF]
+            hof_scores, hof_croms = [hof_scores[i] for i in top], [hof_croms[i] for i in top]
+            if sc[k].item() > mejor_score + 1e-6:
+                mejor_score, sin_mejora = sc[k].item(), 0
+            else:
+                sin_mejora += 1
+            seg = time.time() - t0
+            eta = seg / gens_hechas * (MAX_GENS - gen)
+            print(f"Gen {gen:3d}/{MAX_GENS} | gen: mejor {hist_mejor[-1]:7.1f} prom {hist_prom[-1]:7.1f} (ruido {ruido_gen:.3f}) "
+                  f"| VAL(ruido {RUIDO_VAL}): exito {val_exito[-1]:5.1f}% choque {val_choque[-1]:4.1f}% puntaje {sc[k].item():6.1f} "
+                  f"| sin mejora: {sin_mejora}/{PACIENCIA} | {seg / 60:5.1f} min (restante <= {eta / 60:5.1f} min)")
+            guardar_estado(gen)
+            if sin_mejora >= PACIENCIA:
+                print(f"Parada temprana: {PACIENCIA} validaciones seguidas sin mejora.")
+                parada = True
+                break
+        elif gen % 5 == 0:
+            guardar_estado(gen)
 
+        # ---------------- reproduccion (la mutacion se enfria con las generaciones) ----------------
+        progreso = min(1.0, gen / MAX_GENS)
+        sigma = 0.35 * (1.0 - 0.75 * progreso)          # 0.35 -> 0.0875
+        p_mut = 0.16 - 0.06 * progreso                  # 0.16 -> 0.10
         nueva_pob = poblacion[elite_idx].clone()
-        n_hijos = POP_SIZE - 8
+        n_hijos = POP_SIZE - ELITE
         torneo_idx = torch.randint(0, POP_SIZE, (n_hijos, 4), device=device)
         ganadores = torneo_idx[torch.arange(n_hijos, device=device), torch.argmax(fit[torneo_idx], dim=1)]
         p1 = poblacion[ganadores]
         p2 = poblacion[ganadores[torch.randperm(n_hijos, device=device)]]
-
         alpha = torch.rand((n_hijos, 1), device=device)
         hijos = alpha * p1 + (1.0 - alpha) * p2
-        mask = torch.rand_like(hijos) < 0.16
-        hijos = torch.clamp(hijos + mask * torch.randn_like(hijos) * 0.35, -4.5, 4.5)
+        mask = torch.rand_like(hijos) < p_mut
+        hijos = torch.clamp(hijos + mask * torch.randn_like(hijos) * sigma, -4.5, 4.5)
         poblacion = torch.cat([nueva_pob, hijos], dim=0)
 
+    # ---------------- confirmacion final en un conjunto NUEVO ----------------
+    print(f"\nConfirmacion final: {len(hof_croms)} candidatos del salon de la fama en {len(mapas_conf)} escenarios nuevos x {CONF_REP} repeticiones con ruido...")
+    cands = torch.stack(hof_croms)
+    sc, f_c, ex_c, ch_c = validar(cands, mapas_conf, CONF_REP, RUIDO_VAL)
+    for i in range(len(cands)):
+        print(f"  candidato {i + 1}: exito {100 * ex_c[i].item():5.1f}% | choque {100 * ch_c[i].item():4.1f}% | puntaje {sc[i].item():6.1f} (puntaje en validacion: {hof_scores[i]:6.1f})")
+    kbest = int(torch.argmax(sc))
+    mejor_crom = cands[kbest].clone()
+    print(f"-> elegido: candidato {kbest + 1} (exito {100 * ex_c[kbest].item():.1f}%, choque {100 * ch_c[kbest].item():.1f}% en el conjunto de confirmacion)")
+
     dt_total = time.time() - t0
-    n_esc = len(mapas) + 3 * ALEATORIOS_POR_MAPA
-    print(f"\nEntrenamiento finalizado en {dt_total:.1f} s ({POP_SIZE * NUM_GENS * n_esc:,} trayectorias).")
+    print(f"\nEntrenamiento finalizado en {dt_total / 60:.1f} min ({gens_hechas} generaciones{', parada temprana' if parada else ''}).")
 
     ruta_salida = "modelo_hibrido_rapido.pt" if RAPIDO else RUTA_MODELO
     torch.save({
         "cromosoma": mejor_crom.cpu(),
-        "hist_mejor": hist_mejor,
-        "hist_prom": hist_prom,
-        "val_gen": val_gen,
-        "val_fit": val_fit,
-        "val_exito": val_exito,
+        "cono_rad": CONO_ENTRENAMIENTO,          # el evaluador y el visor leen esto: v1/v2 no lo tienen -> 0.0 (1 rayo)
+        "hist_mejor": hist_mejor, "hist_prom": hist_prom,
+        "val_gen": val_gen, "val_fit": val_fit, "val_exito": val_exito, "val_choque": val_choque,
+        "conf_exito": [100 * e.item() for e in ex_c], "conf_choque": [100 * c.item() for c in ch_c], "conf_elegido": kbest,
     }, ruta_salida)
-    print(f"Modelo guardado en '{ruta_salida}' (mejor fitness de validacion: {mejor_val:.1f})")
+    print(f"Modelo guardado en '{ruta_salida}'")
 
-    plt.figure(figsize=(8.5, 4.8), dpi=150)
-    gens = range(1, NUM_GENS + 1)
-    plt.plot(gens, hist_mejor, "b-", linewidth=1.8, label="Mejor de la generación (tareas sorteadas)")
-    plt.plot(gens, hist_prom, "g--", linewidth=1.3, label=f"Promedio población ({POP_SIZE})")
-    plt.plot(val_gen, val_fit, "ro-", linewidth=1.5, markersize=4, label="Validación (pares no vistos, sin ruido)")
-    plt.title("Evolución del Fitness con pares inicio-meta aleatorios")
-    plt.xlabel("Generación")
-    plt.ylabel("Fitness promedio")
-    plt.grid(True, alpha=0.3)
-    plt.legend(fontsize=8)
+    fig, axs = plt.subplots(1, 2, figsize=(12.5, 4.8), dpi=150)
+    gens = range(1, len(hist_mejor) + 1)
+    axs[0].plot(gens, hist_mejor, "b-", linewidth=1.6, label="Mejor de la generación (tareas sorteadas)")
+    axs[0].plot(gens, hist_prom, "g--", linewidth=1.3, label=f"Promedio población ({POP_SIZE})")
+    axs[0].set_title("Fitness de entrenamiento"); axs[0].set_xlabel("Generación"); axs[0].set_ylabel("Fitness promedio")
+    axs[0].grid(True, alpha=0.3); axs[0].legend(fontsize=8)
+    axs[1].plot(val_gen, val_exito, "go-", markersize=4, label="Éxito [%]")
+    axs[1].plot(val_gen, val_choque, "ro-", markersize=4, label="Choques [%]")
+    axs[1].set_title(f"Validación robusta (pares no vistos, ruido {RUIDO_VAL}, {REP_VAL} repeticiones)")
+    axs[1].set_xlabel("Generación"); axs[1].set_ylabel("%"); axs[1].set_ylim(-3, 103)
+    axs[1].grid(True, alpha=0.3); axs[1].legend(fontsize=8)
     plt.tight_layout()
-    nombre_fig = "evolucion_fitness_rapido.png" if RAPIDO else "evolucion_fitness_gpu_v2.png"
+    nombre_fig = "evolucion_fitness_rapido.png" if RAPIDO else "evolucion_fitness_gpu_v3.png"
     plt.savefig(nombre_fig)
     print(f"Grafica guardada en '{nombre_fig}'")
