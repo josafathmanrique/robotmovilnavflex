@@ -1,0 +1,31 @@
+﻿Mapa,Pares,Control,Ruido,Exito%,Choque%,TiempoAgotado%,PasosMed(exitos),Recorrido[m](exitos),MargenP5[m](exitos)
+Prueba A (Puerta Central),100,FIS Base,0.0,40.0,3.0,57.0,266,25.2,0.36
+Prueba A (Puerta Central),100,FIS Base,0.02,39.0,3.0,58.0,265,25.2,0.35
+Prueba A (Puerta Central),100,FIS Base,0.04,35.0,3.0,62.0,260,24.6,0.37
+Prueba A (Puerta Central),100,Hibrido,0.0,98.0,1.0,1.0,84,9.5,0.35
+Prueba A (Puerta Central),100,Hibrido,0.02,97.0,1.0,2.0,83,9.4,0.34
+Prueba A (Puerta Central),100,Hibrido,0.04,97.0,2.0,1.0,83,9.3,0.32
+Prueba B (Bolsillo en C),100,FIS Base,0.0,54.0,2.0,44.0,207,19.7,0.43
+Prueba B (Bolsillo en C),100,FIS Base,0.02,53.0,2.0,45.0,205,19.6,0.45
+Prueba B (Bolsillo en C),100,FIS Base,0.04,54.0,2.0,44.0,213,20.3,0.41
+Prueba B (Bolsillo en C),100,Hibrido,0.0,78.0,3.0,19.0,85,9.7,0.40
+Prueba B (Bolsillo en C),100,Hibrido,0.02,78.0,2.0,20.0,84,9.5,0.39
+Prueba B (Bolsillo en C),100,Hibrido,0.04,79.0,2.0,19.0,86,9.7,0.39
+Nuevo C (Columnas Dispersas),100,FIS Base,0.0,33.0,21.0,46.0,169,15.8,0.36
+Nuevo C (Columnas Dispersas),100,FIS Base,0.02,32.0,18.0,50.0,166,15.5,0.38
+Nuevo C (Columnas Dispersas),100,FIS Base,0.04,30.0,20.0,50.0,176,16.4,0.42
+Nuevo C (Columnas Dispersas),100,Hibrido,0.0,89.0,7.0,4.0,71,8.1,0.28
+Nuevo C (Columnas Dispersas),100,Hibrido,0.02,90.0,6.0,4.0,74,8.4,0.29
+Nuevo C (Columnas Dispersas),100,Hibrido,0.04,89.0,9.0,2.0,75,8.5,0.29
+Nuevo D (Serpentina Vertical),100,FIS Base,0.0,41.0,4.0,55.0,235,21.8,0.41
+Nuevo D (Serpentina Vertical),100,FIS Base,0.02,41.0,4.0,55.0,243,22.4,0.31
+Nuevo D (Serpentina Vertical),100,FIS Base,0.04,40.0,4.0,56.0,230,21.2,0.31
+Nuevo D (Serpentina Vertical),100,Hibrido,0.0,100.0,0.0,0.0,185,20.7,0.30
+Nuevo D (Serpentina Vertical),100,Hibrido,0.02,98.0,1.0,1.0,184,20.6,0.30
+Nuevo D (Serpentina Vertical),100,Hibrido,0.04,100.0,0.0,0.0,183,20.6,0.30
+Nuevo E (Cuatro Cuartos),100,FIS Base,0.0,10.0,8.0,82.0,150,14.1,0.43
+Nuevo E (Cuatro Cuartos),100,FIS Base,0.02,11.0,4.0,85.0,151,14.3,0.47
+Nuevo E (Cuatro Cuartos),100,FIS Base,0.04,10.0,7.0,83.0,150,14.1,0.45
+Nuevo E (Cuatro Cuartos),100,Hibrido,0.0,99.0,1.0,0.0,74,8.3,0.37
+Nuevo E (Cuatro Cuartos),100,Hibrido,0.02,100.0,0.0,0.0,74,8.2,0.38
+Nuevo E (Cuatro Cuartos),100,Hibrido,0.04,99.0,1.0,0.0,73,8.1,0.38

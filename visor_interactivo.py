@@ -1,11 +1,12 @@
 import sys
 import math
+import time
 import pygame
 import torch
 import numpy as np
 from entrenar_robot_gpu import (
     device, FISVectorizado, leer_sensores_cono, verificar_colision_cuerpo,
-    crear_mapas, crear_mapas_prueba, GeneradorPares, decodificar_ann, control_hibrido,
+    crear_mapas, crear_mapas_prueba, GeneradorPares, GeneradorMapas, decodificar_ann, control_hibrido,
     DT_SIM, RANGO_MAX, RADIO_ROBOT, UMBRAL_META, RUIDO_ENTRENAMIENTO, RUTA_MODELO,
 )
 
@@ -22,6 +23,8 @@ cono = float(checkpoint.get("cono_rad", 0.0))   # semiancho del haz de los senso
 fis = FISVectorizado(device)
 mapas = crear_mapas(device)[:3] + crear_mapas_prueba(device)   # teclas 1-3: entrenamiento | 4-5: paredes nunca vistas
 generador = GeneradorPares(mapas, semilla=5, inicios_por_mapa=25, metas_por_inicio=2)
+gen_mapas = GeneradorMapas(semilla=int(time.time()) % 100000, dev=device)   # [M]: mapa de paredes aleatorias NUEVO
+pares_dinamicos = []                                                       # pares validos del mapa aleatorio actual
 ANG_SENS = [0.0, np.pi / 4, -np.pi / 4]
 
 # Configuración visual PyGame
@@ -129,7 +132,25 @@ while True:
                 paredes_extra = []
                 sim = reiniciar_robot()
             elif evento.key == pygame.K_p:   # par inicio-meta aleatorio en zona libre del mapa actual
-                sim = reiniciar_robot(generador.uno(mapa_idx))
+                par = pares_dinamicos[np.random.randint(len(pares_dinamicos))] if mapa_idx == 5 else generador.uno(mapa_idx)
+                sim = reiniciar_robot(par)
+            elif evento.key == pygame.K_m:   # mapa de paredes aleatorias que el modelo nunca vio
+                nuevo = None
+                while nuevo is None:
+                    cand = gen_mapas.generar()
+                    if cand is None:
+                        continue
+                    gp = GeneradorPares([cand], semilla=int(gen_mapas.rng.randint(1 << 30)), inicios_por_mapa=8,
+                                        metas_por_inicio=1, holgura_nodo=0.65)
+                    if len(gp.pool[0]) >= 3:
+                        nuevo, pares_dinamicos = cand, gp.pool[0]
+                nuevo["inicio"], nuevo["meta"] = pares_dinamicos[0]["inicio"], pares_dinamicos[0]["meta"]
+                if len(mapas) == 5:
+                    mapas.append(nuevo)
+                else:
+                    mapas[5] = nuevo
+                mapa_idx, paredes_extra = 5, []
+                sim = reiniciar_robot()
             elif evento.key == pygame.K_h:
                 usar_ann = not usar_ann
             elif evento.key == pygame.K_n:
@@ -264,6 +285,7 @@ while True:
         "CONTROLES INTERACTIVOS:",
         "[1-3] Mapas de entrenamiento | [4-5] Mapas NUEVOS",
         "[P] Par inicio-meta aleatorio (no memorizado)",
+        "[M] Mapa de paredes ALEATORIAS nuevo",
         "[H] Alternar Hibrido (FIS+ANN) vs Solo FIS",
         f"[N] Ruido sensorial ({RUIDO_ENTRENAMIENTO}, nominal del entrenamiento)",
         "[+ / -] Velocidad de reproduccion",

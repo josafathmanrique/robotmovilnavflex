@@ -10,17 +10,20 @@ Que mide:
   3) GENERALIZACION a pares inicio-meta aleatorios NUNCA vistos, en los 3 mapas base (100 pares por mapa).
   4) GENERALIZACION A ENTORNOS NUEVOS: pares aleatorios en 5 geometrias de paredes que el GA nunca vio
      (Prueba A, Prueba B y los mapas Nuevo C, D y E), 100 pares por mapa.
+  5) GENERALIZACION A MAPAS ALEATORIOS NUNCA VISTOS: 40 mapas de paredes generadas al azar (semilla de evaluacion
+     distinta a las de entrenamiento/validacion/confirmacion), 4 pares por mapa.
 
 Salidas (el sufijo es el nombre del modelo, para poder comparar modelos sin sobrescribir):
   metricas_deterministas_<modelo>.csv, metricas_ruido_<modelo>.csv, metricas_pares_aleatorios_<modelo>.csv
   metricas_mapas_nuevos_<modelo>.csv, fig_mapas_nuevos_<modelo>.png   (seccion 4)
+  metricas_mapas_aleatorios_<modelo>.csv, resumen_mapas_aleatorios_<modelo>.csv, fig_mapas_aleatorios_<modelo>.png   (seccion 5)
   fig_trayectorias_<modelo>.png, fig_distancia_obstaculos_<modelo>.png
 
 Uso:
-  python evaluar_modelo.py                          # modelo_hibrido_gpu_v3.pt
-  python evaluar_modelo.py modelo_hibrido_gpu_v2.pt # otro modelo (v1/v2 se evaluan con 1 rayo por sensor, como se entrenaron)
+  python evaluar_modelo.py                          # modelo_hibrido_gpu_v4.pt
+  python evaluar_modelo.py modelo_hibrido_gpu_v3.pt # otro modelo (v1/v2 se evaluan con 1 rayo por sensor, como se entrenaron)
   python evaluar_modelo.py --no-show                # guarda las figuras sin abrir ventanas
-  python evaluar_modelo.py --solo-nuevos            # SOLO la seccion 4 (mapas con paredes nuevas), rapido
+  python evaluar_modelo.py --solo-nuevos            # SOLO las secciones 4 y 5 (paredes nuevas), rapido
 """
 import sys
 import csv
@@ -30,7 +33,7 @@ import torch
 import matplotlib.pyplot as plt
 
 from entrenar_robot_gpu import (
-    device, FISVectorizado, leer_sensores_cono, crear_mapas, crear_mapas_prueba, GeneradorPares,
+    device, FISVectorizado, leer_sensores_cono, crear_mapas, crear_mapas_prueba, GeneradorPares, GeneradorMapas,
     decodificar_ann, control_hibrido, NUM_GENES, RUTA_MODELO,
     DT_SIM as DT, MAX_PASOS, RANGO_MAX, RADIO_ROBOT as RADIO, UMBRAL_META, PENALIZACION_CHOQUE,
 )
@@ -265,6 +268,82 @@ def evaluar_mapas_nuevos(fis, crom, cono, suf, mostrar):
 
 
 # ==============================================================================
+# SECCION 5: MAPAS DE PAREDES ALEATORIAS NUNCA VISTOS
+# ==============================================================================
+def evaluar_mapas_aleatorios(fis, crom, cono, suf, mostrar):
+    N_MAPAS, PARES_POR_MAPA, REP, RUIDO_N = 40, 4, 5, 0.03
+    gm = GeneradorMapas(semilla=90001, dev=device)      # semilla propia de evaluacion
+    mapas_r, pares_r = [], []
+    while len(mapas_r) < N_MAPAS:
+        m = gm.generar()
+        if m is None:
+            continue
+        gp = GeneradorPares([m], semilla=int(gm.rng.randint(1 << 30)), inicios_por_mapa=8, metas_por_inicio=1, holgura_nodo=0.65)
+        if len(gp.pool[0]) >= PARES_POR_MAPA:
+            mapas_r.append(m)
+            pares_r.append(gp.pool[0][:PARES_POR_MAPA])
+
+    controles = [("FIS Base", None), ("Hibrido", crom)]
+    acum = {(c, s): {"llego": [], "choco": [], "pasos": [], "rec": [], "min": []} for c, _ in controles for s in (0.0, RUIDO_N)}
+    filas = []
+    for k, (m, pares) in enumerate(zip(mapas_r, pares_r)):
+        ini = torch.tensor([p["inicio"] for p in pares], dtype=torch.float32, device=device)
+        met = torch.tensor([p["meta"] for p in pares], dtype=torch.float32, device=device)
+        for nombre_ctrl, c in controles:
+            for s in (0.0, RUIDO_N):
+                rep_n = 1 if s == 0.0 else REP
+                r = simular(m, fis, c, N=len(pares) * rep_n, ruido=s, inicios=ini.repeat_interleave(rep_n, 0),
+                            metas=met.repeat_interleave(rep_n, 0), cono=cono)
+                a = acum[(nombre_ctrl, s)]
+                a["llego"].append(r["llego"]); a["choco"].append(r["choco"]); a["pasos"].append(r["pasos"])
+                a["rec"].append(r["recorrido"]); a["min"].append(r["min_dist"])
+                ex, ch = 100 * r["llego"].float().mean().item(), 100 * r["choco"].float().mean().item()
+                filas.append([k + 1, m["paredes"].shape[0], nombre_ctrl, s, f"{ex:.1f}", f"{ch:.1f}", f"{100 - ex - ch:.1f}"])
+    guardar_csv(f"metricas_mapas_aleatorios_{suf}.csv", ["Mapa", "NParedes", "Control", "Ruido", "Exito%", "Choque%", "TiempoAgotado%"], filas)
+
+    resumen = []
+    for nombre_ctrl, _ in controles:
+        for s in (0.0, RUIDO_N):
+            a = acum[(nombre_ctrl, s)]
+            ll, ch, pa, rc, md = (torch.cat(a[k]) for k in ("llego", "choco", "pasos", "rec", "min"))
+            ex, cc = 100 * ll.float().mean().item(), 100 * ch.float().mean().item()
+            p5 = torch.quantile(md[ll], 0.05).item() if ll.sum() > 1 else float("nan")
+            resumen.append([nombre_ctrl, s, len(ll), f"{ex:.1f}", f"{cc:.1f}", f"{100 - ex - cc:.1f}",
+                            f"{pa[ll].mean().item():.0f}", f"{rc[ll].mean().item():.1f}", f"{p5:.2f}"])
+    enc = ["Control", "Ruido", "Corridas", "Exito%", "Choque%", "TiempoAgotado%", "PasosMed(exitos)", "Recorrido[m](exitos)", "MargenP5[m](exitos)"]
+    imprimir_tabla(f"=== MAPAS ALEATORIOS NUNCA VISTOS ({N_MAPAS} mapas x {PARES_POR_MAPA} pares; ruido > 0: {REP} repeticiones por par) ===", enc, resumen)
+    guardar_csv(f"resumen_mapas_aleatorios_{suf}.csv", enc, resumen)
+
+    # por mapa: en cuantos mapas el hibrido (ruido 0) llega en los 4 pares
+    h0 = [float(f[4]) for f in filas if f[2] == "Hibrido" and f[3] == 0.0]
+    print(f"\nHibrido sin ruido: llega en los 4 pares en {sum(v == 100 for v in h0)} de {len(h0)} mapas; "
+          f"en {sum(v <= 50 for v in h0)} mapas llega en la mitad o menos.")
+
+    # Figura: 12 primeros mapas con las 4 trayectorias del hibrido (ruido 0)
+    fig, axs = plt.subplots(3, 4, figsize=(17, 13))
+    for k in range(12):
+        ax, m, pares = axs.flat[k], mapas_r[k], pares_r[k]
+        ini = torch.tensor([p["inicio"] for p in pares], dtype=torch.float32, device=device)
+        met = torch.tensor([p["meta"] for p in pares], dtype=torch.float32, device=device)
+        r = simular(m, fis, crom, N=len(pares), ruido=0.0, inicios=ini, metas=met, cono=cono)
+        dibujar_paredes(ax, m["paredes"])
+        for i in range(len(pares)):
+            tr = r["tray"][:int(r["pasos"][i].item()) + 1, i, :]
+            color = "tab:green" if r["llego"][i] else ("tab:red" if r["choco"][i] else "darkorange")
+            ax.plot(tr[:, 0], tr[:, 1], "-", color=color, linewidth=1.5)
+            ax.plot(pares[i]["inicio"][0], pares[i]["inicio"][1], "o", color="goldenrod", markersize=5, markeredgecolor="k")
+            ax.plot(pares[i]["meta"][0], pares[i]["meta"][1], "*", color=color, markersize=11, markeredgecolor="k")
+        ax.set_title(f"Mapa aleatorio {k + 1}: llegan {int(r['llego'].sum())}/{len(pares)}", fontsize=10)
+        ax.set_xlim(-0.5, 10.5); ax.set_ylim(-0.5, 10.5); ax.set_aspect("equal"); ax.grid(alpha=0.3)
+    fig.suptitle("Mapas de paredes aleatorias nunca vistos: Hibrido sin ruido (verde = llego, rojo = choque, naranja = tiempo agotado)", fontsize=13)
+    fig.tight_layout(rect=[0, 0, 1, 0.97])
+    fig.savefig(f"fig_mapas_aleatorios_{suf}.png", dpi=130)
+    print(f"\n  -> guardado: fig_mapas_aleatorios_{suf}.png")
+    if mostrar:
+        plt.show()
+
+
+# ==============================================================================
 # PRINCIPAL
 # ==============================================================================
 if __name__ == "__main__":
@@ -289,8 +368,9 @@ if __name__ == "__main__":
 
     controles = [("FIS Base", None), ("Hibrido", crom)]
 
-    if "--solo-nuevos" in sys.argv:          # atajo: solo la seccion 4
-        evaluar_mapas_nuevos(fis, crom, cono, suf, mostrar)
+    if "--solo-nuevos" in sys.argv:          # atajo: solo las secciones 4 y 5
+        evaluar_mapas_nuevos(fis, crom, cono, suf, False)
+        evaluar_mapas_aleatorios(fis, crom, cono, suf, mostrar)
         sys.exit(0)
 
     # ---------------------------------------------------------------- 1) Deterministas (sin ruido)
@@ -367,6 +447,7 @@ if __name__ == "__main__":
 
     # ---------------------------------------------------------------- 3b) Entornos nuevos (paredes nunca vistas) con pares aleatorios
     evaluar_mapas_nuevos(fis, crom, cono, suf, False)
+    evaluar_mapas_aleatorios(fis, crom, cono, suf, False)
 
     # ---------------------------------------------------------------- 4) Figuras (escenarios fijos, sin ruido)
     fig1, axs1 = plt.subplots(2, 4, figsize=(20, 10.5))

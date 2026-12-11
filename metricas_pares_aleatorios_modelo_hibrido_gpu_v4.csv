@@ -1,0 +1,19 @@
+﻿Mapa,Pares,Control,Ruido,Exito%,Choque%,PasosMed(exitos),Recorrido[m](exitos),MargenP5[m](exitos)
+Mapa 1 (Laberinto 3 Pasillos),100,FIS Base,0.0,27.0,11.0,207,19.2,0.35
+Mapa 1 (Laberinto 3 Pasillos),100,FIS Base,0.02,23.0,17.0,192,17.8,0.35
+Mapa 1 (Laberinto 3 Pasillos),100,FIS Base,0.04,23.0,12.0,202,18.8,0.34
+Mapa 1 (Laberinto 3 Pasillos),100,Hibrido,0.0,99.0,0.0,116,13.0,0.36
+Mapa 1 (Laberinto 3 Pasillos),100,Hibrido,0.02,98.0,1.0,116,13.1,0.36
+Mapa 1 (Laberinto 3 Pasillos),100,Hibrido,0.04,98.0,1.0,117,13.1,0.37
+Mapa 2 (Zig-Zag Horizontal),100,FIS Base,0.0,21.0,0.0,142,13.7,0.44
+Mapa 2 (Zig-Zag Horizontal),100,FIS Base,0.02,20.0,0.0,146,14.1,0.44
+Mapa 2 (Zig-Zag Horizontal),100,FIS Base,0.04,20.0,0.0,145,14.0,0.42
+Mapa 2 (Zig-Zag Horizontal),100,Hibrido,0.0,94.0,1.0,122,13.8,0.39
+Mapa 2 (Zig-Zag Horizontal),100,Hibrido,0.02,95.0,1.0,121,13.7,0.40
+Mapa 2 (Zig-Zag Horizontal),100,Hibrido,0.04,95.0,1.0,123,14.0,0.38
+Mapa 3 (Islas Centrales),100,FIS Base,0.0,25.0,5.0,138,13.4,0.51
+Mapa 3 (Islas Centrales),100,FIS Base,0.02,27.0,3.0,141,13.8,0.52
+Mapa 3 (Islas Centrales),100,FIS Base,0.04,27.0,2.0,138,13.4,0.51
+Mapa 3 (Islas Centrales),100,Hibrido,0.0,92.0,0.0,74,8.5,0.46
+Mapa 3 (Islas Centrales),100,Hibrido,0.02,94.0,0.0,80,9.2,0.46
+Mapa 3 (Islas Centrales),100,Hibrido,0.04,94.0,0.0,77,8.8,0.46

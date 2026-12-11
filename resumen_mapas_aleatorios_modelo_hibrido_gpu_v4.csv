@@ -1,0 +1,5 @@
+﻿Control,Ruido,Corridas,Exito%,Choque%,TiempoAgotado%,PasosMed(exitos),Recorrido[m](exitos),MargenP5[m](exitos)
+FIS Base,0.0,160,32.5,21.9,45.6,194,18.1,0.36
+FIS Base,0.03,800,32.6,20.7,46.6,204,19.0,0.35
+Hibrido,0.0,160,87.5,10.6,1.9,86,9.7,0.29
+Hibrido,0.03,800,87.5,10.6,1.9,87,9.7,0.29

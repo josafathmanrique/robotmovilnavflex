@@ -1,0 +1,17 @@
+﻿Mapa,Tipo,Control,Exito%@0.02,Choque%@0.02,Exito%@0.04,Choque%@0.04
+Mapa 1 (Laberinto 3 Pasillos),Entrenamiento,FIS Base,0.0,0.0,0.0,0.0
+Mapa 1 (Laberinto 3 Pasillos),Entrenamiento,Hibrido,100.0,0.0,100.0,0.0
+Mapa 2 (Zig-Zag Horizontal),Entrenamiento,FIS Base,0.0,0.0,0.0,0.0
+Mapa 2 (Zig-Zag Horizontal),Entrenamiento,Hibrido,100.0,0.0,100.0,0.0
+Mapa 3 (Islas Centrales),Entrenamiento,FIS Base,100.0,0.0,98.5,0.0
+Mapa 3 (Islas Centrales),Entrenamiento,Hibrido,100.0,0.0,100.0,0.0
+Mapa 1b (Meta Esquina Inf),Entrenamiento,FIS Base,0.0,0.0,0.0,0.0
+Mapa 1b (Meta Esquina Inf),Entrenamiento,Hibrido,100.0,0.0,100.0,0.0
+Mapa 2b (Retorno Invertido),Entrenamiento,FIS Base,0.0,0.0,0.0,0.0
+Mapa 2b (Retorno Invertido),Entrenamiento,Hibrido,100.0,0.0,100.0,0.0
+Mapa 3b (Meta Cruzada),Entrenamiento,FIS Base,0.0,0.0,0.0,0.0
+Mapa 3b (Meta Cruzada),Entrenamiento,Hibrido,100.0,0.0,100.0,0.0
+Prueba A (Puerta Central),PRUEBA (no vista),FIS Base,56.5,0.0,38.0,0.0
+Prueba A (Puerta Central),PRUEBA (no vista),Hibrido,100.0,0.0,100.0,0.0
+Prueba B (Bolsillo en C),PRUEBA (no vista),FIS Base,100.0,0.0,100.0,0.0
+Prueba B (Bolsillo en C),PRUEBA (no vista),Hibrido,100.0,0.0,100.0,0.0
